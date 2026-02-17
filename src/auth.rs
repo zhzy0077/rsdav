@@ -65,7 +65,9 @@ pub fn build_oauth_authorization_url(
     scope: Option<&str>,
     state: Option<&str>,
 ) -> String {
-    let scope = scope.unwrap_or("https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/contacts");
+    let scope = scope.unwrap_or(
+        "https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/contacts",
+    );
     let state = state.unwrap_or("");
 
     format!(
@@ -88,11 +90,123 @@ pub fn exchange_oauth_code(
     redirect_uri: &str,
     token_url: Option<&str>,
 ) -> Result<OAuth2Token, AuthError> {
-    // This is a placeholder - actual implementation would make HTTP request
-    // to the token endpoint (e.g., https://oauth2.googleapis.com/token for Google)
-    Err(AuthError::OAuth2Error(
-        "Token exchange requires HTTP client. Use DAVClient with OAuth2 credentials.".to_string(),
-    ))
+    let token_url = token_url.unwrap_or("https://oauth2.googleapis.com/token");
+
+    let client = reqwest::blocking::Client::new();
+
+    let mut form_params = vec![
+        ("client_id", client_id),
+        ("code", code),
+        ("redirect_uri", redirect_uri),
+        ("grant_type", "authorization_code"),
+    ];
+
+    if let Some(secret) = client_secret {
+        form_params.push(("client_secret", secret));
+    }
+
+    let response = client
+        .post(token_url)
+        .form(&form_params)
+        .send()
+        .map_err(|e| AuthError::HttpError(e.to_string()))?;
+
+    if !response.status().is_success() {
+        let body = response.text().unwrap_or_default();
+        return Err(AuthError::OAuth2Error(format!(
+            "Token exchange failed: {}",
+            body
+        )));
+    }
+
+    let token_response: serde_json::Value = response
+        .json()
+        .map_err(|e| AuthError::OAuth2Error(e.to_string()))?;
+
+    let access_token = token_response["access_token"]
+        .as_str()
+        .ok_or_else(|| AuthError::OAuth2Error("Missing access_token in response".to_string()))?
+        .to_string();
+
+    let refresh_token = token_response["refresh_token"]
+        .as_str()
+        .map(|s| s.to_string());
+
+    let token_type = token_response["token_type"]
+        .as_str()
+        .unwrap_or("Bearer")
+        .to_string();
+
+    let expires_in = token_response["expires_in"].as_i64();
+
+    Ok(OAuth2Token {
+        access_token,
+        refresh_token,
+        token_type,
+        expires_in,
+    })
+}
+
+/// OAuth2 token refresh.
+///
+/// Refresh an access token using a refresh token.
+pub fn refresh_oauth_token(
+    client_id: &str,
+    client_secret: Option<&str>,
+    refresh_token: &str,
+    token_url: Option<&str>,
+) -> Result<OAuth2Token, AuthError> {
+    let token_url = token_url.unwrap_or("https://oauth2.googleapis.com/token");
+
+    let client = reqwest::blocking::Client::new();
+
+    let mut form_params = vec![
+        ("client_id", client_id),
+        ("refresh_token", refresh_token),
+        ("grant_type", "refresh_token"),
+    ];
+
+    if let Some(secret) = client_secret {
+        form_params.push(("client_secret", secret));
+    }
+
+    let response = client
+        .post(token_url)
+        .form(&form_params)
+        .send()
+        .map_err(|e| AuthError::HttpError(e.to_string()))?;
+
+    if !response.status().is_success() {
+        let body = response.text().unwrap_or_default();
+        return Err(AuthError::OAuth2Error(format!(
+            "Token refresh failed: {}",
+            body
+        )));
+    }
+
+    let token_response: serde_json::Value = response
+        .json()
+        .map_err(|e| AuthError::OAuth2Error(e.to_string()))?;
+
+    let access_token = token_response["access_token"]
+        .as_str()
+        .ok_or_else(|| AuthError::OAuth2Error("Missing access_token in response".to_string()))?
+        .to_string();
+
+    // Note: refresh_token is not typically returned on refresh
+    let token_type = token_response["token_type"]
+        .as_str()
+        .unwrap_or("Bearer")
+        .to_string();
+
+    let expires_in = token_response["expires_in"].as_i64();
+
+    Ok(OAuth2Token {
+        access_token,
+        refresh_token: Some(refresh_token.to_string()),
+        token_type,
+        expires_in,
+    })
 }
 
 /// OAuth2 token information.

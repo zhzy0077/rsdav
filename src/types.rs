@@ -6,14 +6,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone)]
 pub enum DAVCredential {
     /// Basic authentication with username and password.
-    Basic {
-        username: String,
-        password: String,
-    },
+    Basic { username: String, password: String },
     /// Bearer token authentication.
-    Bearer {
-        token: String,
-    },
+    Bearer { token: String },
     /// OAuth2 authentication.
     OAuth2 {
         client_id: String,
@@ -25,10 +20,7 @@ pub enum DAVCredential {
         redirect_url: Option<String>,
     },
     /// Digest authentication.
-    Digest {
-        username: String,
-        password: String,
-    },
+    Digest { username: String, password: String },
     /// No authentication (anonymous access).
     Anonymous,
 }
@@ -63,6 +55,101 @@ impl DAVCredential {
             token_url: None,
             authorization_code: None,
             redirect_url: None,
+        }
+    }
+
+    /// Create OAuth2 authentication credentials with full options.
+    pub fn oauth2_with_options(
+        client_id: impl Into<String>,
+        client_secret: Option<String>,
+        access_token: Option<String>,
+        refresh_token: Option<String>,
+        token_url: Option<String>,
+        authorization_code: Option<String>,
+        redirect_url: Option<String>,
+    ) -> Self {
+        DAVCredential::OAuth2 {
+            client_id: client_id.into(),
+            client_secret,
+            access_token,
+            refresh_token,
+            token_url,
+            authorization_code,
+            redirect_url,
+        }
+    }
+
+    /// Get access token if available.
+    pub fn access_token(&self) -> Option<&str> {
+        match self {
+            DAVCredential::OAuth2 { access_token, .. } => access_token.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Get refresh token if available.
+    pub fn refresh_token(&self) -> Option<&str> {
+        match self {
+            DAVCredential::OAuth2 { refresh_token, .. } => refresh_token.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Check if credentials need refresh.
+    pub fn needs_refresh(&self) -> bool {
+        matches!(self, DAVCredential::OAuth2 { refresh_token, .. } if refresh_token.is_some() && self.access_token().is_none())
+    }
+
+    /// Check if credentials are OAuth2.
+    pub fn is_oauth2(&self) -> bool {
+        matches!(self, DAVCredential::OAuth2 { .. })
+    }
+
+    /// Get client ID for OAuth2.
+    pub fn client_id(&self) -> Option<&str> {
+        match self {
+            DAVCredential::OAuth2 { client_id, .. } => Some(client_id),
+            _ => None,
+        }
+    }
+
+    /// Get client secret for OAuth2.
+    pub fn client_secret(&self) -> Option<&str> {
+        match self {
+            DAVCredential::OAuth2 { client_secret, .. } => client_secret.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Get token URL for OAuth2.
+    pub fn token_url(&self) -> Option<&str> {
+        match self {
+            DAVCredential::OAuth2 { token_url, .. } => token_url.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Clone credentials with a new access token.
+    pub fn with_access_token(&self, access_token: String) -> Self {
+        match self {
+            DAVCredential::OAuth2 {
+                client_id,
+                client_secret,
+                refresh_token,
+                token_url,
+                authorization_code,
+                redirect_url,
+                ..
+            } => DAVCredential::OAuth2 {
+                client_id: client_id.clone(),
+                client_secret: client_secret.clone(),
+                access_token: Some(access_token),
+                refresh_token: refresh_token.clone(),
+                token_url: token_url.clone(),
+                authorization_code: authorization_code.clone(),
+                redirect_url: redirect_url.clone(),
+            },
+            _ => self.clone(),
         }
     }
 

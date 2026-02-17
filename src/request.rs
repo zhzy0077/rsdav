@@ -2,7 +2,7 @@
 
 use crate::auth::build_auth_header;
 use crate::types::DAVCredential;
-use crate::util::xml::{build_propfind_request, parse_propfind_response, DAVResource};
+use crate::util::xml::{parse_propfind_response, DAVResource};
 use thiserror::Error;
 
 /// DAV request errors.
@@ -49,11 +49,14 @@ impl DAVHttpClient {
     }
 
     /// Build a request with authentication.
-    pub fn build_request(&self, method: &str, url: &str) -> Result<reqwest::blocking::RequestBuilder, DAVError> {
-        let mut builder = self.client.request(
-            reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
-            url,
-        );
+    pub fn build_request(
+        &self,
+        method: &str,
+        url: &str,
+    ) -> Result<reqwest::blocking::RequestBuilder, DAVError> {
+        let mut builder = self
+            .client
+            .request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(), url);
 
         if let Some(auth) = build_auth_header(&self.credential) {
             builder = builder.header("Authorization", auth.as_str());
@@ -63,8 +66,16 @@ impl DAVHttpClient {
     }
 
     /// Perform a custom DAV request with a custom body.
-    pub fn dav_request(&self, method: &str, url: &str, depth: Option<&str>, body: &str, content_type: &str) -> Result<String, DAVError> {
-        let mut builder = self.build_request(method, url)?
+    pub fn dav_request(
+        &self,
+        method: &str,
+        url: &str,
+        depth: Option<&str>,
+        body: &str,
+        content_type: &str,
+    ) -> Result<String, DAVError> {
+        let mut builder = self
+            .build_request(method, url)?
             .header("Content-Type", content_type);
 
         if let Some(d) = depth {
@@ -77,16 +88,25 @@ impl DAVHttpClient {
         let status = response.status();
 
         if !status.is_success() && status.as_u16() != 207 {
-            return Err(DAVError::Status(status.as_u16(), response.text().unwrap_or_default()));
+            return Err(DAVError::Status(
+                status.as_u16(),
+                response.text().unwrap_or_default(),
+            ));
         }
 
         Ok(response.text()?)
     }
 
     /// Perform a PROPFIND request.
-    pub fn propfind(&self, url: &str, depth: &str, props: Option<&[&str]>) -> Result<Vec<DAVResource>, DAVError> {
-        let body = build_propfind_request(depth, props);
-        let request = self.build_request("PROPFIND", url)?
+    pub fn propfind(
+        &self,
+        url: &str,
+        depth: &str,
+        props: Option<&[&str]>,
+    ) -> Result<Vec<DAVResource>, DAVError> {
+        let body = crate::util::xml::build_propfind_request(depth, props);
+        let request = self
+            .build_request("PROPFIND", url)?
             .header("Content-Type", "application/xml; charset=utf-8")
             .header("Depth", depth)
             .body(body);
@@ -95,16 +115,53 @@ impl DAVHttpClient {
 
         let status = response.status();
         if !status.is_success() && status.as_u16() != 207 {
-            return Err(DAVError::Status(status.as_u16(), response.text().unwrap_or_default()));
+            return Err(DAVError::Status(
+                status.as_u16(),
+                response.text().unwrap_or_default(),
+            ));
         }
 
         let body = response.text()?;
-        Ok(parse_propfind_response(&body))
+        let resources = parse_propfind_response(&body);
+        Ok(resources)
+    }
+
+    /// Build a PROPFIND request body with custom properties.
+    pub fn build_propfind_request_with_props(&self, _depth: &str, props: &[&str]) -> String {
+        let props_xml = props
+            .iter()
+            .map(|p| {
+                // Handle namespaced properties (keep their namespace)
+                if p.contains(':') {
+                    format!("<{} />", p)
+                } else {
+                    format!("<D:{} />", p)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8" ?>
+<D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:X3="http://calendarserver.org/ns/">
+<D:prop>
+{}
+</D:prop>
+</D:propfind>"#,
+            props_xml
+        )
     }
 
     /// Perform a PUT request to create/update a resource.
-    pub fn put(&self, url: &str, data: &str, content_type: &str, etag: Option<&str>) -> Result<String, DAVError> {
-        let mut builder = self.build_request("PUT", url)?
+    pub fn put(
+        &self,
+        url: &str,
+        data: &str,
+        content_type: &str,
+        etag: Option<&str>,
+    ) -> Result<String, DAVError> {
+        let mut builder = self
+            .build_request("PUT", url)?
             .header("Content-Type", content_type)
             .body(data.to_string());
 
@@ -116,7 +173,10 @@ impl DAVHttpClient {
         let status = response.status();
 
         if !status.is_success() && status.as_u16() != 201 && status.as_u16() != 204 {
-            return Err(DAVError::Status(status.as_u16(), response.text().unwrap_or_default()));
+            return Err(DAVError::Status(
+                status.as_u16(),
+                response.text().unwrap_or_default(),
+            ));
         }
 
         // Return the ETag from the response
@@ -140,7 +200,10 @@ impl DAVHttpClient {
         let status = response.status();
 
         if !status.is_success() && status.as_u16() != 204 {
-            return Err(DAVError::Status(status.as_u16(), response.text().unwrap_or_default()));
+            return Err(DAVError::Status(
+                status.as_u16(),
+                response.text().unwrap_or_default(),
+            ));
         }
 
         Ok(())
@@ -153,7 +216,10 @@ impl DAVHttpClient {
 
         let status = response.status();
         if !status.is_success() {
-            return Err(DAVError::Status(status.as_u16(), response.text().unwrap_or_default()));
+            return Err(DAVError::Status(
+                status.as_u16(),
+                response.text().unwrap_or_default(),
+            ));
         }
 
         let etag = response
@@ -169,7 +235,8 @@ impl DAVHttpClient {
 
     /// Perform a REPORT request (used for sync-collection).
     pub fn report(&self, url: &str, depth: &str, body: &str) -> Result<String, DAVError> {
-        let request = self.build_request("REPORT", url)?
+        let request = self
+            .build_request("REPORT", url)?
             .header("Content-Type", "application/xml; charset=utf-8")
             .header("Depth", depth)
             .body(body.to_string());
@@ -178,7 +245,10 @@ impl DAVHttpClient {
 
         let status = response.status();
         if !status.is_success() && status.as_u16() != 207 {
-            return Err(DAVError::Status(status.as_u16(), response.text().unwrap_or_default()));
+            return Err(DAVError::Status(
+                status.as_u16(),
+                response.text().unwrap_or_default(),
+            ));
         }
 
         Ok(response.text()?)
@@ -191,7 +261,10 @@ impl DAVHttpClient {
 
         let status = response.status();
         if !status.is_success() {
-            return Err(DAVError::Status(status.as_u16(), response.text().unwrap_or_default()));
+            return Err(DAVError::Status(
+                status.as_u16(),
+                response.text().unwrap_or_default(),
+            ));
         }
 
         // Parse DAV header to determine supported features
@@ -199,11 +272,7 @@ impl DAVHttpClient {
             .headers()
             .get("dav")
             .and_then(|v| v.to_str().ok())
-            .map(|s| {
-                s.split(',')
-                    .map(|s| s.trim().to_string())
-                    .collect()
-            })
+            .map(|s| s.split(',').map(|s| s.trim().to_string()).collect())
             .unwrap_or_default();
 
         Ok(dav_header)
@@ -218,7 +287,8 @@ impl DAVHttpClient {
 </D:prop>
 </D:mkcalendar>"#;
 
-        let request = self.build_request("MKCALENDAR", url)?
+        let request = self
+            .build_request("MKCALENDAR", url)?
             .header("Content-Type", "application/xml; charset=utf-8")
             .body(body);
 
@@ -226,7 +296,10 @@ impl DAVHttpClient {
         let status = response.status();
 
         if !status.is_success() && status.as_u16() != 201 {
-            return Err(DAVError::Status(status.as_u16(), response.text().unwrap_or_default()));
+            return Err(DAVError::Status(
+                status.as_u16(),
+                response.text().unwrap_or_default(),
+            ));
         }
 
         Ok(())
@@ -240,7 +313,10 @@ impl DAVHttpClient {
         let status = response.status();
 
         if !status.is_success() && status.as_u16() != 201 {
-            return Err(DAVError::Status(status.as_u16(), response.text().unwrap_or_default()));
+            return Err(DAVError::Status(
+                status.as_u16(),
+                response.text().unwrap_or_default(),
+            ));
         }
 
         Ok(())
@@ -273,7 +349,10 @@ pub fn dav_request(
     let status = response.status();
 
     if !status.is_success() {
-        return Err(DAVError::Status(status.as_u16(), response.text().unwrap_or_default()));
+        return Err(DAVError::Status(
+            status.as_u16(),
+            response.text().unwrap_or_default(),
+        ));
     }
 
     Ok(response.text()?)

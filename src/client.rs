@@ -3,8 +3,8 @@
 use crate::request::{DAVError, DAVHttpClient};
 use crate::types::{DAVAccount, DAVCollection, DAVCredential, DAVObject};
 use crate::util::xml::{
-    build_calendar_multiget, build_calendar_query, build_freebusy_query,
-    build_addressbook_multiget, build_addressbook_query, build_sync_request, parse_propfind_response,
+    build_addressbook_multiget, build_addressbook_query, build_calendar_multiget,
+    build_calendar_query, build_freebusy_query, build_sync_request, parse_propfind_response,
 };
 use url::Url;
 
@@ -19,7 +19,10 @@ impl DAVClient {
     pub fn new(base_url: &str, credential: DAVCredential) -> Result<Self, DAVError> {
         let base_url = Url::parse(base_url)?;
         let http_client = DAVHttpClient::new(credential)?;
-        Ok(DAVClient { http_client, base_url })
+        Ok(DAVClient {
+            http_client,
+            base_url,
+        })
     }
 
     /// Get the base URL.
@@ -89,7 +92,9 @@ impl DAVClient {
     pub fn get_current_user_principal(&self) -> Result<Option<String>, DAVError> {
         // Try PROPFIND with current-user-principal
         let props = vec!["current-user-principal", "principal-URL", "owner"];
-        let resources = self.http_client.propfind(self.base_url.as_str(), "0", Some(&props))?;
+        let resources = self
+            .http_client
+            .propfind(self.base_url.as_str(), "0", Some(&props))?;
 
         for resource in resources {
             // The current-user-principal is typically returned as a href
@@ -149,23 +154,136 @@ impl DAVClient {
     }
 
     /// Get all calendars from CALDAV home.
-    pub fn get_calendars(&self) -> Result<Vec<DAVCollection>, DAVError> {
+    ///
+    /// Filters by supported components (VEVENT, VTODO, etc.) if specified.
+    pub fn get_calendars(
+        &self,
+        components: Option<&[&str]>,
+    ) -> Result<Vec<DAVCollection>, DAVError> {
         let caldav_url = match self.discover_caldav()? {
             Some(url) => url,
             None => return Ok(Vec::new()),
         };
 
-        let resources = self.http_client.propfind(&caldav_url, "1", None)?;
+        // Build custom props including CALDAV-specific ones
+        let props = vec![
+            "displayname",
+            "resourcetype",
+            "getetag",
+            "getcontenttype",
+            "getctag",
+            "sync-token",
+            "calendar-description",
+            "calendar-timezone",
+            "calendar-color",
+            "supported-calendar-component-set",
+        ];
+
+        let body = self
+            .http_client
+            .build_propfind_request_with_props("1", &props);
+
+        let response = self.http_client.dav_request(
+            "PROPFIND",
+            &caldav_url,
+            Some("1"),
+            &body,
+            "application/xml; charset=utf-8",
+        )?;
+
+        let resources = crate::util::xml::parse_propfind_response(&response);
 
         let calendars: Vec<DAVCollection> = resources
             .into_iter()
             .filter(|r| r.is_collection || r.resource_type.as_deref() == Some("calendar"))
+            .filter(|r| {
+                // Filter by components if specified
+                if let Some(comps) = components {
+                    if let Some(ref supported) = r.components {
+                        return comps.iter().any(|c| supported.contains(&c.to_string()));
+                    }
+                    // If components specified but we can't parse, include calendar anyway
+                    return true;
+                }
+                true
+            })
             .map(|r| {
                 let mut calendar = DAVCollection::new(r.href.clone());
                 calendar.display_name = r.display_name;
-                calendar.description = r.content_type.clone();
-                calendar.ctag = r.etag;
+                calendar.description = r.calendar_description.or(r.content_type.clone());
+                calendar.ctag = r.ctag.or(r.etag);
+                calendar.sync_token = r.sync_token;
                 calendar.id = Some(r.href.clone());
+                calendar.timezone = r.timezone;
+                calendar.calendar_color = r.calendar_color;
+                calendar.resourcetype = r.resource_type.map(|rt| vec![rt]);
+                calendar.components = r.components;
+                calendar
+            })
+            .collect();
+
+        Ok(calendars)
+    }
+
+    /// Get all calendars from a specific URL.
+    ///
+    /// Filters by supported components (VEVENT, VTODO, etc.) if specified.
+    pub fn get_calendars_from_url(
+        &self,
+        url: &str,
+        components: Option<&[&str]>,
+    ) -> Result<Vec<DAVCollection>, DAVError> {
+        let props = vec![
+            "displayname",
+            "resourcetype",
+            "getetag",
+            "getcontenttype",
+            "getctag",
+            "sync-token",
+            "calendar-description",
+            "calendar-timezone",
+            "calendar-color",
+            "supported-calendar-component-set",
+        ];
+
+        let body = self
+            .http_client
+            .build_propfind_request_with_props("1", &props);
+
+        let response = self.http_client.dav_request(
+            "PROPFIND",
+            url,
+            Some("1"),
+            &body,
+            "application/xml; charset=utf-8",
+        )?;
+
+        let resources = crate::util::xml::parse_propfind_response(&response);
+
+        let calendars: Vec<DAVCollection> = resources
+            .into_iter()
+            .filter(|r| r.is_collection || r.resource_type.as_deref() == Some("calendar"))
+            .filter(|r| {
+                // Filter by components if specified
+                if let Some(comps) = components {
+                    if let Some(ref supported) = r.components {
+                        return comps.iter().any(|c| supported.contains(&c.to_string()));
+                    }
+                    return true;
+                }
+                true
+            })
+            .map(|r| {
+                let mut calendar = DAVCollection::new(r.href.clone());
+                calendar.display_name = r.display_name;
+                calendar.description = r.calendar_description.or(r.content_type.clone());
+                calendar.ctag = r.ctag.or(r.etag);
+                calendar.sync_token = r.sync_token;
+                calendar.id = Some(r.href.clone());
+                calendar.timezone = r.timezone;
+                calendar.calendar_color = r.calendar_color;
+                calendar.resourcetype = r.resource_type.map(|rt| vec![rt]);
+                calendar.components = r.components;
                 calendar
             })
             .collect();
@@ -177,9 +295,13 @@ impl DAVClient {
     ///
     /// This fetches the calendar-user-address-set property from the principal
     /// to get the user's own addresses.
-    pub fn fetch_calendar_user_addresses(&self, principal_url: &str) -> Result<Vec<String>, DAVError> {
+    pub fn fetch_calendar_user_addresses(
+        &self,
+        principal_url: &str,
+    ) -> Result<Vec<String>, DAVError> {
         // Build a PROPFIND request for calendar-user-address-set
-        let props_xml = r#"<C:calendar-user-address-set xmlns:C="urn:ietf:params:xml:ns:caldav" />"#;
+        let props_xml =
+            r#"<C:calendar-user-address-set xmlns:C="urn:ietf:params:xml:ns:caldav" />"#;
 
         let body = format!(
             r#"<?xml version="1.0" encoding="utf-8" ?>
@@ -321,7 +443,6 @@ impl DAVClient {
 
         Ok(objects)
     }
-
     /// Fetch calendar events using calendar-multiget REPORT.
     ///
     /// This fetches specific events by their URLs efficiently.
@@ -351,10 +472,7 @@ impl DAVClient {
     }
 
     /// Query contacts from an addressbook using addressbook-query REPORT.
-    pub fn addressbook_query(
-        &self,
-        addressbook_url: &str,
-    ) -> Result<Vec<DAVObject>, DAVError> {
+    pub fn addressbook_query(&self, addressbook_url: &str) -> Result<Vec<DAVObject>, DAVError> {
         let body = build_addressbook_query();
         let response = self.http_client.report(addressbook_url, "1", &body)?;
         let resources = parse_propfind_response(&response);
@@ -413,19 +531,38 @@ impl DAVClient {
     }
 
     /// Create or update an object.
-    pub fn put_object(&self, url: &str, data: &str, content_type: &str) -> Result<String, DAVError> {
+    pub fn put_object(
+        &self,
+        url: &str,
+        data: &str,
+        content_type: &str,
+    ) -> Result<String, DAVError> {
         self.http_client.put(url, data, content_type, None)
     }
 
     /// Create or update a calendar event.
-    pub fn put_calendar_event(&self, calendar_url: &str, event_id: &str, data: &str) -> Result<String, DAVError> {
+    pub fn put_calendar_event(
+        &self,
+        calendar_url: &str,
+        event_id: &str,
+        data: &str,
+    ) -> Result<String, DAVError> {
         let url = format!("{}{}.ics", calendar_url.trim_end_matches('/'), event_id);
         self.http_client.put(&url, data, "text/calendar", None)
     }
 
     /// Create or update a contact.
-    pub fn put_contact(&self, addressbook_url: &str, contact_id: &str, data: &str) -> Result<String, DAVError> {
-        let url = format!("{}{}.vcf", addressbook_url.trim_end_matches('/'), contact_id);
+    pub fn put_contact(
+        &self,
+        addressbook_url: &str,
+        contact_id: &str,
+        data: &str,
+    ) -> Result<String, DAVError> {
+        let url = format!(
+            "{}{}.vcf",
+            addressbook_url.trim_end_matches('/'),
+            contact_id
+        );
         self.http_client.put(&url, data, "text/vcard", None)
     }
 
@@ -435,14 +572,22 @@ impl DAVClient {
     }
 
     /// Delete a calendar event.
-    pub fn delete_calendar_event(&self, calendar_url: &str, event_id: &str) -> Result<(), DAVError> {
+    pub fn delete_calendar_event(
+        &self,
+        calendar_url: &str,
+        event_id: &str,
+    ) -> Result<(), DAVError> {
         let url = format!("{}{}.ics", calendar_url.trim_end_matches('/'), event_id);
         self.http_client.delete(&url, None)
     }
 
     /// Delete a contact.
     pub fn delete_contact(&self, addressbook_url: &str, contact_id: &str) -> Result<(), DAVError> {
-        let url = format!("{}{}.vcf", addressbook_url.trim_end_matches('/'), contact_id);
+        let url = format!(
+            "{}{}.vcf",
+            addressbook_url.trim_end_matches('/'),
+            contact_id
+        );
         self.http_client.delete(&url, None)
     }
 
@@ -452,7 +597,11 @@ impl DAVClient {
     }
 
     /// Check if a collection has changed (is dirty) based on ctag.
-    pub fn is_collection_dirty(&self, url: &str, current_ctag: Option<&str>) -> Result<(bool, Option<String>), DAVError> {
+    pub fn is_collection_dirty(
+        &self,
+        url: &str,
+        current_ctag: Option<&str>,
+    ) -> Result<(bool, Option<String>), DAVError> {
         let props = vec!["getctag"];
         let resources = self.http_client.propfind(url, "0", Some(&props))?;
 
@@ -472,9 +621,47 @@ impl DAVClient {
     /// Get supported reports for a collection.
     pub fn supported_reports(&self, url: &str) -> Result<Vec<String>, DAVError> {
         let props = vec!["supported-report-set"];
-        let _resources = self.http_client.propfind(url, "0", Some(&props))?;
-        // For now, return empty - full implementation would parse the supported-report-set
-        Ok(vec![])
+        let body = self
+            .http_client
+            .build_propfind_request_with_props("0", &props);
+
+        let response = self.http_client.dav_request(
+            "PROPFIND",
+            url,
+            Some("0"),
+            &body,
+            "application/xml; charset=utf-8",
+        )?;
+
+        let resources = parse_propfind_response(&response);
+
+        if let Some(_resource) = resources.first() {
+            // Parse supported-report-set from the response
+            // This is a simplified implementation - full parsing would need XML namespace handling
+            let reports_xml = &response;
+            let mut supported_reports = Vec::new();
+
+            // Simple string parsing for common reports
+            let report_types = vec![
+                "calendar-query",
+                "calendar-multiget",
+                "addressbook-query",
+                "addressbook-multiget",
+                "sync-collection",
+                "expand-property",
+                "principal-property-search",
+            ];
+
+            for report in report_types {
+                if reports_xml.contains(report) {
+                    supported_reports.push(report.to_string());
+                }
+            }
+
+            Ok(supported_reports)
+        } else {
+            Ok(vec![])
+        }
     }
 
     /// Sync collection using sync-collection REPORT.
@@ -488,9 +675,7 @@ impl DAVClient {
 
         let resources = parse_propfind_response(&response);
 
-        let sync_token = resources
-            .first()
-            .and_then(|r| r.sync_token.clone());
+        let sync_token = resources.first().and_then(|r| r.sync_token.clone());
 
         let objects: Vec<DAVObject> = resources
             .into_iter()
@@ -505,6 +690,89 @@ impl DAVClient {
             .collect();
 
         Ok((objects, sync_token))
+    }
+
+    /// Smart sync collection with detailed results.
+    ///
+    /// This compares local objects with remote objects and returns:
+    /// - created: objects that exist remotely but not locally
+    /// - updated: objects that exist both locally and remotely but have different etags
+    /// - deleted: objects that exist locally but not remotely
+    /// - unchanged: objects that exist both locally and remotely with same etag
+    pub fn smart_sync_collection(
+        &self,
+        url: &str,
+        local_objects: &[DAVObject],
+        sync_token: Option<&str>,
+    ) -> Result<(crate::types::SyncResult, Option<String>), DAVError> {
+        let body = build_sync_request(sync_token, None);
+        let response = self.http_client.report(url, "1", &body)?;
+
+        let resources = parse_propfind_response(&response);
+
+        let new_sync_token = resources.first().and_then(|r| r.sync_token.clone());
+
+        // Parse remote objects
+        let remote_objects: Vec<DAVObject> = resources
+            .into_iter()
+            .filter(|r| !r.is_collection)
+            .map(|r| {
+                let mut object = DAVObject::new(String::new());
+                object.url = Some(r.href.clone());
+                object.etag = r.etag.clone();
+                object.content_type = r.content_type.clone();
+                object
+            })
+            .collect();
+
+        // Compare with local objects
+        let mut created = Vec::new();
+        let mut updated = Vec::new();
+        let mut deleted = Vec::new();
+        let mut unchanged = Vec::new();
+
+        for remote in &remote_objects {
+            if let Some(local) = local_objects.iter().find(|l| {
+                l.url
+                    .as_ref()
+                    .map(|u| u.contains(remote.url.as_ref().unwrap_or(&String::new())))
+                    .unwrap_or(false)
+            }) {
+                // Object exists locally too
+                if local.etag.as_ref() != remote.etag.as_ref() {
+                    // Etag different - updated
+                    updated.push(remote.clone());
+                } else {
+                    // Same etag - unchanged
+                    unchanged.push(remote.clone());
+                }
+            } else {
+                // Object doesn't exist locally - created
+                created.push(remote.clone());
+            }
+        }
+
+        // Find deleted objects (exist locally but not remotely)
+        for local in local_objects {
+            if !remote_objects.iter().any(|r| {
+                local
+                    .url
+                    .as_ref()
+                    .map(|u| r.url.as_ref().map(|ru| u.contains(ru)).unwrap_or(false))
+                    .unwrap_or(false)
+            }) {
+                deleted.push(local.clone());
+            }
+        }
+
+        let result = crate::types::SyncResult {
+            created,
+            updated,
+            deleted,
+            unchanged,
+        };
+
+        Ok((result, new_sync_token))
     }
 
     /// Get the underlying HTTP client for advanced operations.
@@ -539,7 +807,10 @@ impl DAVClient {
         }
 
         if let Some(tz) = timezone {
-            props.push_str(&format!("<C:calendar-timezone>{}</C:calendar-timezone>\n", tz));
+            props.push_str(&format!(
+                "<C:calendar-timezone>{}</C:calendar-timezone>\n",
+                tz
+            ));
         }
 
         if let Some(c) = color {
@@ -547,7 +818,10 @@ impl DAVClient {
         }
 
         if let Some(desc) = description {
-            props.push_str(&format!("<C:calendar-description>{}</C:calendar-description>\n", desc));
+            props.push_str(&format!(
+                "<C:calendar-description>{}</C:calendar-description>\n",
+                desc
+            ));
         }
 
         let body = if props.is_empty() {
@@ -556,7 +830,8 @@ impl DAVClient {
 <D:prop>
 <D:displayname>Calendar</D:displayname>
 </D:prop>
-</D:mkcalendar>"#.to_string()
+</D:mkcalendar>"#
+                .to_string()
         } else {
             format!(
                 r#"<?xml version="1.0" encoding="utf-8"?>
@@ -569,7 +844,9 @@ impl DAVClient {
             )
         };
 
-        let request = self.http_client.build_request("MKCALENDAR", url)?
+        let request = self
+            .http_client
+            .build_request("MKCALENDAR", url)?
             .header("Content-Type", "application/xml; charset=utf-8")
             .body(body);
 
@@ -577,7 +854,10 @@ impl DAVClient {
         let status = response.status();
 
         if !status.is_success() && status.as_u16() != 201 {
-            return Err(DAVError::Status(status.as_u16(), response.text().unwrap_or_default()));
+            return Err(DAVError::Status(
+                status.as_u16(),
+                response.text().unwrap_or_default(),
+            ));
         }
 
         Ok(())
@@ -609,7 +889,8 @@ impl DAVClient {
         let request = if body.is_empty() {
             self.http_client.build_request("MKCOL", url)?
         } else {
-            self.http_client.build_request("MKCOL", url)?
+            self.http_client
+                .build_request("MKCOL", url)?
                 .header("Content-Type", "application/xml; charset=utf-8")
                 .body(body)
         };
@@ -618,7 +899,10 @@ impl DAVClient {
         let status = response.status();
 
         if !status.is_success() && status.as_u16() != 201 {
-            return Err(DAVError::Status(status.as_u16(), response.text().unwrap_or_default()));
+            return Err(DAVError::Status(
+                status.as_u16(),
+                response.text().unwrap_or_default(),
+            ));
         }
 
         Ok(())
@@ -660,7 +944,8 @@ impl DAVClient {
                 // Try principal URL first
                 if let Some(ref principal) = account.principal_url {
                     // Try to get calendar-home-set from principal
-                    let props_xml = r#"<C:calendar-home-set xmlns:C="urn:ietf:params:xml:ns:caldav" />"#;
+                    let props_xml =
+                        r#"<C:calendar-home-set xmlns:C="urn:ietf:params:xml:ns:caldav" />"#;
                     let body = format!(
                         r#"<?xml version="1.0" encoding="utf-8" ?>
 <D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
@@ -697,7 +982,7 @@ impl DAVClient {
                 // Load calendars if requested
                 if load_collections {
                     if let Some(ref home_url) = account.home_url {
-                        account.calendars = Some(self.get_calendars_from_url(home_url)?);
+                        account.calendars = Some(self.get_calendars_from_url(home_url, None)?);
                     }
                 }
 
@@ -714,7 +999,8 @@ impl DAVClient {
             crate::types::DAVAccountType::CardDav => {
                 // Try principal URL first
                 if let Some(ref principal) = account.principal_url {
-                    let props_xml = r#"<AB:addressbook-home-set xmlns:AB="urn:ietf:params:xml:ns:carddav" />"#;
+                    let props_xml =
+                        r#"<AB:addressbook-home-set xmlns:AB="urn:ietf:params:xml:ns:carddav" />"#;
                     let body = format!(
                         r#"<?xml version="1.0" encoding="utf-8" ?>
 <D:propfind xmlns:D="DAV:" xmlns:AB="urn:ietf:params:xml:ns:carddav">
@@ -768,27 +1054,6 @@ impl DAVClient {
         }
 
         Ok(account)
-    }
-
-    /// Get calendars from a specific URL.
-    fn get_calendars_from_url(&self, url: &str) -> Result<Vec<DAVCollection>, DAVError> {
-        let resources = self.http_client.propfind(url, "1", None)?;
-
-        let calendars: Vec<DAVCollection> = resources
-            .into_iter()
-            .filter(|r| r.is_collection || r.resource_type.as_deref() == Some("calendar"))
-            .map(|r| {
-                let mut calendar = DAVCollection::new(r.href.clone());
-                calendar.display_name = r.display_name;
-                calendar.description = r.content_type.clone();
-                calendar.ctag = r.etag.clone();
-                calendar.sync_token = r.sync_token.clone();
-                calendar.id = Some(r.href.clone());
-                calendar
-            })
-            .collect();
-
-        Ok(calendars)
     }
 
     /// Get addressbooks from a specific URL.

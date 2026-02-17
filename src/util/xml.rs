@@ -11,46 +11,77 @@ pub fn parse_propfind_response(xml: &str) -> Vec<DAVResource> {
 
     let mut current_resource: Option<DAVResource> = None;
     let mut current_element = String::new();
+    let mut in_resourcetype = false;
     let mut buf = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                // Strip namespace prefix for easier matching (e.g., "d:href" -> "href")
+                let name = name.split(':').last().unwrap_or(&name).to_string();
+
                 // Check if this is a DAV:response element
-                if name == "response" || name.contains("response") {
+                if name == "response" {
                     current_resource = Some(DAVResource::default());
+                    in_resourcetype = false;
+                } else if name == "resourcetype" {
+                    in_resourcetype = true;
                 }
                 current_element = name;
             }
             Ok(Event::Empty(ref e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = name.split(':').last().unwrap_or(&name).to_string();
+
                 // Check if this is a DAV:response element
-                if name == "response" || name.contains("response") {
+                if name == "response" {
                     current_resource = Some(DAVResource::default());
-                }
-                // Process the empty element - pass a marker to indicate it's an empty element
-                if let Some(ref mut resource) = current_resource {
-                    parse_dav_empty_element(resource, &name);
+                } else if name == "resourcetype" {
+                    in_resourcetype = true;
+                } else if let Some(ref mut resource) = current_resource {
+                    // Handle empty elements inside resourcetype
+                    if in_resourcetype {
+                        match name.as_str() {
+                            "collection" => {
+                                resource.is_collection = true;
+                            }
+                            "calendar" => {
+                                resource.resource_type = Some("calendar".to_string());
+                                resource.is_collection = true;
+                            }
+                            "addressbook" => {
+                                resource.resource_type = Some("addressbook".to_string());
+                                resource.is_collection = true;
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 current_element = name;
             }
             Ok(Event::Text(ref e)) => {
                 if let Some(ref mut resource) = current_resource {
                     if let Ok(text) = e.unescape() {
-                        let text = text.to_string();
-                        parse_dav_text(resource, &current_element, &text);
+                        let text = text.trim().to_string();
+                        if !text.is_empty() {
+                            parse_dav_text(resource, &current_element, &text, in_resourcetype);
+                        }
                     }
                 }
             }
             Ok(Event::End(ref e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = name.split(':').last().unwrap_or(&name).to_string();
+
                 if name == "response" {
                     if let Some(resource) = current_resource.take() {
                         if !resource.href.is_empty() {
                             resources.push(resource);
                         }
                     }
+                } else if name == "resourcetype" {
+                    in_resourcetype = false;
                 }
             }
             Ok(Event::Eof) => break,
@@ -67,6 +98,7 @@ pub fn parse_propfind_response(xml: &str) -> Vec<DAVResource> {
 }
 
 /// Handle empty elements (like <collection/>) which indicate boolean properties.
+#[allow(dead_code)]
 fn parse_dav_empty_element(resource: &mut DAVResource, element: &str) {
     match element {
         "collection" => {
@@ -85,47 +117,71 @@ fn parse_dav_empty_element(resource: &mut DAVResource, element: &str) {
 }
 
 /// Parse text content of DAV elements.
-fn parse_dav_text(resource: &mut DAVResource, element: &str, text: &str) {
+fn parse_dav_text(resource: &mut DAVResource, element: &str, text: &str, in_resourcetype: bool) {
     let text = text.trim();
     if text.is_empty() {
         return;
     }
 
+    // Strip namespace prefix
+    let element = element.split(':').last().unwrap_or(element);
+
+    // Handle nested elements inside resourcetype
+    if in_resourcetype {
+        match element {
+            "collection" => {
+                resource.is_collection = true;
+                return;
+            }
+            "calendar" => {
+                resource.resource_type = Some("calendar".to_string());
+                resource.is_collection = true;
+                return;
+            }
+            "addressbook" => {
+                resource.resource_type = Some("addressbook".to_string());
+                resource.is_collection = true;
+                return;
+            }
+            _ => {}
+        }
+    }
+
     match element {
-        "href" | "d:href" => {
+        "href" => {
             if resource.href.is_empty() {
                 resource.href = text.to_string();
             }
         }
-        "displayname" | "d:displayname" => {
+        "displayname" => {
             if resource.display_name.is_none() {
                 resource.display_name = Some(text.to_string());
             }
         }
-        "getetag" | "d:getetag" => {
+        "getetag" => {
             if resource.etag.is_none() {
                 resource.etag = Some(text.trim_matches('"').to_string());
             }
         }
-        "getcontenttype" | "d:getcontenttype" => {
+        "getcontenttype" => {
             if resource.content_type.is_none() {
                 resource.content_type = Some(text.to_string());
             }
         }
-        "getlastmodified" | "d:getlastmodified" => {
+        "getlastmodified" => {
             if resource.last_modified.is_none() {
                 resource.last_modified = Some(text.to_string());
             }
         }
-        "getcontentlength" | "d:getcontentlength" => {
+        "getcontentlength" => {
             if resource.content_length.is_none() {
                 resource.content_length = text.parse().ok();
             }
         }
-        "sync-token" | "d:sync-token" => {
+        "sync-token" => {
             resource.sync_token = Some(text.to_string());
         }
-        "getctag" | "d:getctag" | "CTAG" => {
+        "getctag" | "CTAG" => {
             resource.ctag = Some(text.to_string());
         }
         "collection" => {
@@ -148,18 +204,18 @@ pub fn build_propfind_request(_depth: &str, props: Option<&[&str]>) -> String {
     let props_xml = match props {
         Some(props) => props
             .iter()
-            .map(|p| format!("<d:{} />", p))
+            .map(|p| format!("<D:{} />", p))
             .collect::<Vec<_>>()
             .join("\n"),
         None => {
             // Default props to fetch
-            r#"<d:displayname />
-<d:resourcetype />
-<d:getetag />
-<d:getcontenttype />
-<d:getcontentlength />
-<d:getlastmodified />
-<d:sync-token />"#
+            r#"<D:displayname />
+<D:resourcetype />
+<D:getetag />
+<D:getcontenttype />
+<D:getcontentlength />
+<D:getlastmodified />
+<D:sync-token />"#
                 .to_string()
         }
     };
@@ -353,6 +409,16 @@ pub struct DAVResource {
     pub sync_token: Option<String>,
     /// Collection ctag (calendar-server).
     pub ctag: Option<String>,
+    /// Calendar-specific: supported components (VEVENT, VTODO, etc.).
+    pub components: Option<Vec<String>>,
+    /// Calendar-specific: timezone.
+    pub timezone: Option<String>,
+    /// Calendar-specific: color.
+    pub calendar_color: Option<String>,
+    /// Calendar-specific: description.
+    pub calendar_description: Option<String>,
+    /// Supported reports.
+    pub supported_reports: Option<Vec<String>>,
 }
 
 /// Serialize to XML.
@@ -428,10 +494,93 @@ mod tests {
         let resources = parse_propfind_response(xml);
         assert_eq!(resources.len(), 1);
         assert_eq!(resources[0].href, "/dav/calendars/work/");
-        assert_eq!(
-            resources[0].display_name,
-            Some("Work Calendar".to_string())
-        );
+        assert_eq!(resources[0].display_name, Some("Work Calendar".to_string()));
         assert!(resources[0].is_collection);
+    }
+
+    #[test]
+    fn test_parse_propfind_response_with_namespace_prefix() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/dav/calendars/work/</d:href>
+    <d:displayname>Work Calendar</d:displayname>
+    <d:resourcetype>
+      <d:collection/>
+      <cal:calendar xmlns:cal="urn:ietf:params:xml:ns:caldav"/>
+    </d:resourcetype>
+    <d:getetag>"abc123"</d:getetag>
+  </d:response>
+</d:multistatus>"#;
+
+        let resources = parse_propfind_response(xml);
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0].href, "/dav/calendars/work/");
+        assert_eq!(resources[0].display_name, Some("Work Calendar".to_string()));
+        assert!(resources[0].is_collection);
+        assert_eq!(resources[0].resource_type, Some("calendar".to_string()));
+        assert_eq!(resources[0].etag, Some("abc123".to_string()));
+    }
+
+    #[test]
+    fn test_parse_propfind_response_with_sync_token() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/dav/calendars/work/</d:href>
+    <d:displayname>Work Calendar</d:displayname>
+    <d:resourcetype>
+      <d:collection/>
+      <cal:calendar xmlns:cal="urn:ietf:params:xml:ns:caldav"/>
+    </d:resourcetype>
+    <d:sync-token>http://sabre.io/ns/sync/1</d:sync-token>
+  </d:response>
+</d:multistatus>"#;
+
+        let resources = parse_propfind_response(xml);
+        assert_eq!(resources.len(), 1);
+        assert_eq!(
+            resources[0].sync_token,
+            Some("http://sabre.io/ns/sync/1".to_string())
+        );
+    }
+
+    #[test]
+    fn test_build_calendar_query() {
+        let request =
+            build_calendar_query(Some("20260220T000000Z"), Some("20260228T235959Z"), None);
+        assert!(request.contains("calendar-query"));
+        assert!(request.contains("filter"));
+        assert!(request.contains("comp-filter"));
+        assert!(request.contains("time-range"));
+    }
+
+    #[test]
+    fn test_build_calendar_multiget() {
+        let request = build_calendar_multiget(&["/cal/event1.ics", "/cal/event2.ics"]);
+        assert!(request.contains("calendar-multiget"));
+        assert!(request.contains("href"));
+        assert!(request.contains("event1.ics"));
+    }
+
+    #[test]
+    fn test_build_addressbook_query() {
+        let request = build_addressbook_query();
+        assert!(request.contains("addressbook-query"));
+        assert!(request.contains("filter"));
+    }
+
+    #[test]
+    fn test_build_addressbook_multiget() {
+        let request = build_addressbook_multiget(&["/ab/contact1.vcf"]);
+        assert!(request.contains("addressbook-multiget"));
+        assert!(request.contains("contact1.vcf"));
+    }
+
+    #[test]
+    fn test_build_freebusy_query() {
+        let request = build_freebusy_query("20260220T000000Z", "20260228T235959Z");
+        assert!(request.contains("free-busy-query"));
+        assert!(request.contains("time-range"));
     }
 }
