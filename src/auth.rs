@@ -2,6 +2,7 @@
 
 use crate::types::DAVCredential;
 use base64::Engine;
+use reqwest::Client;
 use urlencoding;
 
 /// Build authentication headers from credentials.
@@ -23,7 +24,6 @@ pub fn build_auth_header(credential: &DAVCredential) -> Option<HeaderValue> {
             }
         }
         DAVCredential::Digest { .. } => {
-            // Digest auth requires a challenge-response cycle, handled separately
             None
         }
         DAVCredential::Anonymous => None,
@@ -37,14 +37,12 @@ pub struct HeaderValue {
 }
 
 impl HeaderValue {
-    /// Create a new header value.
     pub fn from_str(s: &str) -> Result<Self, std::convert::Infallible> {
         Ok(HeaderValue {
             value: s.to_string(),
         })
     }
 
-    /// Get the header value as a string.
     pub fn as_str(&self) -> &str {
         &self.value
     }
@@ -57,8 +55,6 @@ impl From<HeaderValue> for reqwest::header::HeaderValue {
 }
 
 /// Build OAuth2 authorization URL.
-///
-/// This builds the URL needed for OAuth2 authorization code flow.
 pub fn build_oauth_authorization_url(
     client_id: &str,
     redirect_uri: &str,
@@ -80,10 +76,7 @@ pub fn build_oauth_authorization_url(
 }
 
 /// OAuth2 token exchange.
-///
-/// Exchange an authorization code for access and refresh tokens.
-/// This is typically done via an HTTP request to the token endpoint.
-pub fn exchange_oauth_code(
+pub async fn exchange_oauth_code(
     client_id: &str,
     client_secret: Option<&str>,
     code: &str,
@@ -92,7 +85,7 @@ pub fn exchange_oauth_code(
 ) -> Result<OAuth2Token, AuthError> {
     let token_url = token_url.unwrap_or("https://oauth2.googleapis.com/token");
 
-    let client = reqwest::blocking::Client::new();
+    let client = Client::new();
 
     let mut form_params = vec![
         ("client_id", client_id),
@@ -109,10 +102,11 @@ pub fn exchange_oauth_code(
         .post(token_url)
         .form(&form_params)
         .send()
+        .await
         .map_err(|e| AuthError::HttpError(e.to_string()))?;
 
     if !response.status().is_success() {
-        let body = response.text().unwrap_or_default();
+        let body = response.text().await.unwrap_or_default();
         return Err(AuthError::OAuth2Error(format!(
             "Token exchange failed: {}",
             body
@@ -121,6 +115,7 @@ pub fn exchange_oauth_code(
 
     let token_response: serde_json::Value = response
         .json()
+        .await
         .map_err(|e| AuthError::OAuth2Error(e.to_string()))?;
 
     let access_token = token_response["access_token"]
@@ -148,9 +143,7 @@ pub fn exchange_oauth_code(
 }
 
 /// OAuth2 token refresh.
-///
-/// Refresh an access token using a refresh token.
-pub fn refresh_oauth_token(
+pub async fn refresh_oauth_token(
     client_id: &str,
     client_secret: Option<&str>,
     refresh_token: &str,
@@ -158,7 +151,7 @@ pub fn refresh_oauth_token(
 ) -> Result<OAuth2Token, AuthError> {
     let token_url = token_url.unwrap_or("https://oauth2.googleapis.com/token");
 
-    let client = reqwest::blocking::Client::new();
+    let client = Client::new();
 
     let mut form_params = vec![
         ("client_id", client_id),
@@ -174,10 +167,11 @@ pub fn refresh_oauth_token(
         .post(token_url)
         .form(&form_params)
         .send()
+        .await
         .map_err(|e| AuthError::HttpError(e.to_string()))?;
 
     if !response.status().is_success() {
-        let body = response.text().unwrap_or_default();
+        let body = response.text().await.unwrap_or_default();
         return Err(AuthError::OAuth2Error(format!(
             "Token refresh failed: {}",
             body
@@ -186,6 +180,7 @@ pub fn refresh_oauth_token(
 
     let token_response: serde_json::Value = response
         .json()
+        .await
         .map_err(|e| AuthError::OAuth2Error(e.to_string()))?;
 
     let access_token = token_response["access_token"]
@@ -193,7 +188,6 @@ pub fn refresh_oauth_token(
         .ok_or_else(|| AuthError::OAuth2Error("Missing access_token in response".to_string()))?
         .to_string();
 
-    // Note: refresh_token is not typically returned on refresh
     let token_type = token_response["token_type"]
         .as_str()
         .unwrap_or("Bearer")
@@ -212,24 +206,17 @@ pub fn refresh_oauth_token(
 /// OAuth2 token information.
 #[derive(Debug, Clone)]
 pub struct OAuth2Token {
-    /// Access token.
     pub access_token: String,
-    /// Refresh token (if available).
     pub refresh_token: Option<String>,
-    /// Token type (usually "Bearer").
     pub token_type: String,
-    /// Expiration time in seconds.
     pub expires_in: Option<i64>,
 }
 
 /// Authentication errors.
 #[derive(Debug)]
 pub enum AuthError {
-    /// OAuth2 error.
     OAuth2Error(String),
-    /// HTTP error.
     HttpError(String),
-    /// Invalid credentials.
     InvalidCredentials(String),
 }
 
